@@ -1,0 +1,17 @@
+{
+  "start_time": "2026-08-10T06:19:50.198415+00:00",
+  "duration_seconds": 3.1,
+  "catalogue_pages_discovered": 3,
+  "urls_discovered": 60,
+  "pages_fetched_network": 0,
+  "cache_hits": 63,
+  "valid_records": 60,
+  "invalid_records": 0,
+  "failed_pages": 1,
+  "errors": [
+    {
+      "url": "https://books.toscrape.com/catalogue/broken-page-test_9999/index.html",
+      "error": "HTTP Error Status 404 for https://books.toscrape.com/catalogue/broken-page-test_9999/index.html"
+    }
+  ]
+}
