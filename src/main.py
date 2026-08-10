@@ -13,7 +13,6 @@ USER_AGENT = "FlyRankInternshipA9/1.0 (+https://github.com/yourusername/scraper)
 TIMEOUT_SEC = 5
 POLITE_DELAY_SEC = 0.5
 
-# Map rating text to integers
 RATING_MAP = {
     "One": 1,
     "Two": 2,
@@ -22,8 +21,15 @@ RATING_MAP = {
     "Five": 5,
 }
 
+# Global counters for run reporting
+metrics = {
+    "pages_fetched_network": 0,
+    "cache_hits": 0,
+    "failed_pages": 0,
+    "failed_urls": [],
+}
 
-# --- Stage 4: Pydantic Schema ---
+
 class BookRecord(BaseModel):
     title: str = Field(min_length=1)
     product_url: HttpUrl
@@ -37,27 +43,45 @@ class BookRecord(BaseModel):
     fetched_at: str
 
 
-# --- Stage 1 & 2: Fetching & Discovery ---
 def fetch_with_cache(url: str, cache_filename: str) -> tuple[str, bool]:
+    """Fetches a URL with local cache support, single retry for 5xx/timeouts, and metric tracking."""
     cache_path = os.path.join("cache", cache_filename)
 
+    # 1. Check local cache
     if os.path.exists(cache_path):
         with open(cache_path, "r", encoding="utf-8") as f:
             content = f.read()
+        metrics["cache_hits"] += 1
         return content, True
 
-    time.sleep(POLITE_DELAY_SEC)
+    # Helper function for HTTP GET
+    def _do_fetch():
+        time.sleep(POLITE_DELAY_SEC)
+        headers = {"User-Agent": USER_AGENT}
+        return requests.get(url, headers=headers, timeout=TIMEOUT_SEC)
 
-    headers = {"User-Agent": USER_AGENT}
+    # 2. Network fetch with 1-time retry for timeouts or 5xx
+    response = None
     try:
-        response = requests.get(url, headers=headers, timeout=TIMEOUT_SEC)
-    except requests.exceptions.RequestException as e:
-        raise RuntimeError(f"Network error fetching {url}: {e}")
+        response = _do_fetch()
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+        print(f"WARN: Initial fetch failed for {url} ({e}). Retrying once after 1s...")
+        time.sleep(1.0)
+        response = _do_fetch()
 
+    # Check status code rules
     if response.status_code != 200:
-        raise RuntimeError(f"HTTP Error Status {response.status_code} for {url}")
+        if response.status_code >= 500:
+            print(f"WARN: Server error {response.status_code} for {url}. Retrying once...")
+            time.sleep(1.0)
+            response = _do_fetch()
 
+        if response.status_code != 200:
+            raise RuntimeError(f"HTTP Error Status {response.status_code} for {url}")
+
+    # Success: Save to cache
     html = response.text
+    metrics["pages_fetched_network"] += 1
     os.makedirs("cache", exist_ok=True)
     with open(cache_path, "w", encoding="utf-8") as f:
         f.write(html)
@@ -65,7 +89,7 @@ def fetch_with_cache(url: str, cache_filename: str) -> tuple[str, bool]:
     return html, False
 
 
-def discover_books(start_url: str, max_pages: int = 3) -> list[dict]:
+def discover_books(start_url: str, max_pages: int = 3) -> tuple[list[dict], int]:
     items = []
     current_url = start_url
     pages_crawled = 0
@@ -99,10 +123,9 @@ def discover_books(start_url: str, max_pages: int = 3) -> list[dict]:
             seen_urls.add(item["product_url"])
             unique_items.append(item)
 
-    return unique_items
+    return unique_items, pages_crawled
 
 
-# --- Stage 3: Raw Extraction ---
 def extract_raw_book(product_url: str, source_page: str, index: int) -> dict:
     safe_slug = re.sub(r"[^a-zA-Z0-9_-]", "_", product_url.split("/")[-2])
     cache_file = f"book-{index:02d}-{safe_slug}.html"
@@ -145,7 +168,6 @@ def extract_raw_book(product_url: str, source_page: str, index: int) -> dict:
     }
 
 
-# --- Stage 4: Cleaning & Validation ---
 def clean_and_normalize(raw_record: dict) -> tuple[Optional[dict], Optional[dict]]:
     try:
         price_match = re.search(r"[\d.]+", raw_record.get("price_text", ""))
@@ -170,38 +192,60 @@ def clean_and_normalize(raw_record: dict) -> tuple[Optional[dict], Optional[dict
         }
 
 
-def store_records(valid_records: list[dict], error_records: list[dict]):
+def generate_run_report(start_time: float, catalogue_pages: int, urls_discovered: int, valid_count: int, invalid_count: int):
     os.makedirs("output", exist_ok=True)
+    end_time = time.time()
 
-    unique_books = {}
-    for book in valid_records:
-        unique_books[book["product_url"]] = book
+    report = {
+        "start_time": datetime.datetime.fromtimestamp(start_time, tz=datetime.timezone.utc).isoformat(),
+        "duration_seconds": round(end_time - start_time, 2),
+        "catalogue_pages_discovered": catalogue_pages,
+        "urls_discovered": urls_discovered,
+        "pages_fetched_network": metrics["pages_fetched_network"],
+        "cache_hits": metrics["cache_hits"],
+        "valid_records": valid_count,
+        "invalid_records": invalid_count,
+        "failed_pages": metrics["failed_pages"],
+        "errors": metrics["failed_urls"],
+    }
 
-    final_books = list(unique_books.values())
+    with open(os.path.join("output", "run-report.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
 
-    with open(os.path.join("output", "books.json"), "w", encoding="utf-8") as f:
-        json.dump(final_books, f, indent=2, ensure_ascii=False)
-
-    with open(os.path.join("output", "errors.json"), "w", encoding="utf-8") as f:
-        json.dump(error_records, f, indent=2, ensure_ascii=False)
-
-    return len(final_books), len(error_records)
+    return report
 
 
-# --- Execution Block ---
 if __name__ == "__main__":
+    start_timestamp = time.time()
     start_catalogue = "https://books.toscrape.com/catalogue/page-1.html"
 
     print("--- Stage 2: Discovering Links ---")
-    book_targets = discover_books(start_catalogue, max_pages=3)
+    book_targets, catalogue_pages_count = discover_books(start_catalogue, max_pages=3)
 
-    print("\n--- Stage 3: Extracting Raw Records ---")
+    # --- Stage 5 Failure Drill: Inject one deliberately broken URL ---
+    fake_broken_target = {
+        "product_url": "https://books.toscrape.com/catalogue/broken-page-test_9999/index.html",
+        "source_page": start_catalogue
+    }
+    book_targets.append(fake_broken_target)
+
+    print(f"Total targets (including 1 injected broken target): {len(book_targets)}")
+
+    print("\n--- Stage 3 & 5: Extracting Records with Failure Resilience ---")
     raw_records = []
     for idx, target in enumerate(book_targets, start=1):
-        record = extract_raw_book(target["product_url"], target["source_page"], idx)
-        raw_records.append(record)
+        try:
+            record = extract_raw_book(target["product_url"], target["source_page"], idx)
+            raw_records.append(record)
+        except Exception as e:
+            print(f"FAILED [Target #{idx}]: {target['product_url']} - Error: {e}")
+            metrics["failed_pages"] += 1
+            metrics["failed_urls"].append({
+                "url": target["product_url"],
+                "error": str(e)
+            })
 
-    print("\n--- Stage 4: Cleaning, Validating & Storing ---")
+    print("\n--- Stage 4: Cleaning & Validating ---")
     valid_records = []
     error_records = []
 
@@ -212,7 +256,25 @@ if __name__ == "__main__":
         else:
             error_records.append(err)
 
-    stored_count, error_count = store_records(valid_records, error_records)
+    # Store valid records
+    os.makedirs("output", exist_ok=True)
+    unique_books = {b["product_url"]: b for b in valid_records}
+    final_books = list(unique_books.values())
 
-    print(f"Stored valid records: {stored_count}")
-    print(f"Errors captured: {error_count}")
+    with open(os.path.join("output", "books.json"), "w", encoding="utf-8") as f:
+        json.dump(final_books, f, indent=2, ensure_ascii=False)
+
+    with open(os.path.join("output", "errors.json"), "w", encoding="utf-8") as f:
+        json.dump(error_records, f, indent=2, ensure_ascii=False)
+
+    # Stage 5: Generate Final Run Report
+    report = generate_run_report(
+        start_time=start_timestamp,
+        catalogue_pages=catalogue_pages_count,
+        urls_discovered=len(book_targets) - 1,  # exclude the injected fake
+        valid_count=len(final_books),
+        invalid_count=len(error_records)
+    )
+
+    print("\n=== RUN REPORT SUMMARY ===")
+    print(json.dumps(report, indent=2))
